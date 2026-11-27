@@ -13,6 +13,17 @@ Action (Box[-1,1]^4, continuous):
 Sent straight to the flight controller (moveByRollPitchYawrateZAsync). The sign of the API
 roll / pitch / yaw-rate is auto-calibrated once at start-up (on the first instance).
 
+SYNCHRONISED STEPPING (v3): the simulation is PAUSED between steps. Every env.step() sends the
+command, advances the sim by EXACTLY --dt seconds (simContinueForTime) and only then reads
+state + images from the frozen sim. So one step = dt of sim time no matter how loaded the machine
+is (1 env or 10 envs, dashboard or not): training and eval see the same dynamics. The old
+free-running behaviour (sim keeps running while Python renders / infers) is still available
+with --async-step. Per-episode timing (sim dt per step, wall dt per step, mean speed) is printed
+and logged to TensorBoard under timing/ so you can verify it.
+NOTE: policies / replay buffers made with the old free-running steps do not match these dynamics.
+Fine-tuning from an old checkpoint works (the old buffer is ignored automatically); for the
+cleanest result retrain.
+
 Reward (v2, anti-loiter): progress toward the goal (retreat costs more than approach earns),
 stall penalty when the closing speed is below --v-min, larger time penalty, crash penalty never
 cheaper than hovering until timeout, obstacle-proximity penalty that fades near the goal.
@@ -29,13 +40,19 @@ RANDOM GOALS: a new goal is drawn from a verified goal bank (goals.json) at the 
   RESUME an earlier run (loads <ckpt>, keeps TensorBoard curves going, trains 100k more steps):
     python airsim_sac.py --mode train --goal-file goals.json --n-envs 10 --max-ep-steps 250 --goal-radius 3.0 \
         --resume --extra-steps 100000 --dashboard
-    python airsim_sac.py --mode eval  --goal 60 10 -3 --ckpt sac_airsim.zip --dashboard
+  EVAL (use the SAME --goal-radius / --max-ep-steps / --dt as training):
+    python airsim_sac.py --mode eval  --goal 60 10 -3 --goal-radius 3.0 --max-ep-steps 250 \
+        --ckpt sac_airsim.zip --dashboard
     tensorboard --logdir runs
+
+Replay buffer: saved atomically (temp file + rename) so an interrupted save can never leave an
+empty / truncated buffer; an unreadable buffer on --resume is skipped instead of crashing.
+When stopping training press Ctrl+C ONCE and wait for the "saved ..." line.
 
 pip install numpy msgpack-rpc-python
 pip install airsim opencv-python torch tensorboard stable-baselines3 gymnasium
 """
-import argparse, csv, json, math, os, shutil
+import argparse, csv, json, math, os, pickle, shutil, time
 from collections import deque
 import airsim, cv2, numpy as np
 import gymnasium as gym
@@ -64,6 +81,11 @@ Z_FLOOR = -0.5            # never command a z target below this (NED, ground sid
 ACT_SMOOTH = 0.6          # 0..1 low-pass on actions (1 = no smoothing)
 FLIP_DEG = 70.0           # terminate if |roll| or |pitch| exceeds this
 V_NORM = 4.0              # m/s used to normalise the velocity observation
+
+# ---- synchronised stepping
+CMD_HOLD = 5.0            # s: how long a command stays valid. Much longer than dt on purpose: while the
+                          # sim is paused the command must not time out; the next step replaces it.
+CMD_SETTLE = 0.005        # s: tiny wait so the command RPC is processed before simContinueForTime
 
 
 # ------------------------------------------------------ quaternion helpers
@@ -115,11 +137,12 @@ class AirSimEnv(gym.Env):
                  w_time=0.03, w_smooth=0.01, r_collide=-10.0, r_goal=10.0,
                  w_stall=0.05, v_min=1.0, retreat_mult=1.5, prox_fade=4.0,
                  ip="127.0.0.1", port=41451, dashboard=False,
-                 pitch_sign=0, roll_sign=0, yaw_sign=0, goal_bank=None):
+                 pitch_sign=0, roll_sign=0, yaw_sign=0, goal_bank=None, sync=True):
         super().__init__()
         self.c = airsim.MultirotorClient(ip=ip, port=port)
         self.c.confirmConnection()
         self.dt, self.max_steps, self.start = dt, max_steps, start
+        self.sync = sync                                    # True: sim paused between steps, exactly dt per step
         self.goal = None if goal is None else np.array(goal, np.float64)  # NED (x, y, z)
         # random goals: a new one is drawn from this bank at every reset()
         self.goal_bank = None if goal_bank is None else np.asarray(goal_bank, np.float64)
@@ -150,6 +173,12 @@ class AirSimEnv(gym.Env):
         self.act = np.zeros(4, np.float32)        # smoothed action actually applied
         self.prev_a = np.zeros(4, np.float32)     # previous raw action
         self.roll_cmd = self.tilt_f = self.yaw_rate_cmd = 0.0
+        # timing diagnostics (per episode)
+        self.sim_t = 0.0                          # sim time (s) of the latest state
+        self.prev_sim_t = None
+        self.prev_wall = None
+        self.tm_sim = self.tm_wall = self.tm_speed = 0.0
+        self.tm_n = self.tm_wn = 0
         self.dash = Dashboard(self) if dashboard else None
 
     @property
@@ -158,7 +187,9 @@ class AirSimEnv(gym.Env):
 
     # ---------------------------------------------------------- state / obs
     def _state(self):
-        k = self.c.getMultirotorState().kinematics_estimated
+        st = self.c.getMultirotorState()
+        k = st.kinematics_estimated
+        self.sim_t = float(st.timestamp) * 1e-9               # ns -> s
         p, o, v = k.position, k.orientation, k.linear_velocity
         self.p = np.array([p.x_val, p.y_val, p.z_val])
         self.v_world = np.array([v.x_val, v.y_val, v.z_val])
@@ -207,7 +238,9 @@ class AirSimEnv(gym.Env):
 
     # ------------------------------------------------------------ calibration
     def _takeoff_to_start(self):
+        """Runs with the sim UNPAUSED (the .join() calls need simulated time to pass)."""
         c = self.c
+        c.simPause(False)
         c.reset()
         c.enableApiControl(True)
         c.armDisarm(True)
@@ -248,7 +281,9 @@ class AirSimEnv(gym.Env):
     # ------------------------------------------------------------ gym API
     def reset(self, seed=None, options=None):
         super().reset(seed=seed)
-        self._takeoff_to_start()
+        self._takeoff_to_start()                       # unpaused
+        if self.sync:
+            self.c.simPause(True)                      # freeze: from now on only step() advances time
         if self.goal_bank is not None:                 # NEW RANDOM GOAL EVERY EPISODE
             self.goal = self.goal_bank[self.np_random.integers(len(self.goal_bank))].copy()
         self.steps, self.ep_r = 0, 0.0
@@ -257,6 +292,10 @@ class AirSimEnv(gym.Env):
         self.prev_a[:] = 0.0
         self.roll_cmd = self.tilt_f = self.yaw_rate_cmd = 0.0
         obs = self._observe()
+        self.prev_sim_t = self.sim_t                   # timing diagnostics restart
+        self.prev_wall = None
+        self.tm_sim = self.tm_wall = self.tm_speed = 0.0
+        self.tm_n = self.tm_wn = 0
         if self.goal is not None:
             self.prev_dist = self.goal_dist(self.p)
         if self.dash:
@@ -264,6 +303,10 @@ class AirSimEnv(gym.Env):
         return obs, {}
 
     def step(self, action):
+        now = time.perf_counter()
+        wall_dt = None if self.prev_wall is None else now - self.prev_wall   # full cycle incl. policy inference
+        self.prev_wall = now
+
         self.steps += 1
         self.total += 1
         a = np.clip(np.asarray(action, np.float32).reshape(4), -1.0, 1.0)
@@ -274,11 +317,29 @@ class AirSimEnv(gym.Env):
         self.yaw_rate_cmd = float(self.act[2]) * YAW_RATE_MAX  # + = turn right
         z_cmd = float(np.clip(self.p[2] - float(self.act[3]) * ALT_LEAD, -Z_CEIL, Z_FLOOR))
 
-        self.c.moveByRollPitchYawrateZAsync(
-            self.roll_sign * self.roll_cmd, self.pitch_sign * self.tilt_f,
-            self.yaw_sign * self.yaw_rate_cmd, z_cmd, self.dt).join()
+        if self.sync:
+            # sim is paused: queue the command (held long enough to survive the pause), then let
+            # the sim run EXACTLY dt seconds. simContinueForTime blocks and re-pauses by itself.
+            self.c.moveByRollPitchYawrateZAsync(
+                self.roll_sign * self.roll_cmd, self.pitch_sign * self.tilt_f,
+                self.yaw_sign * self.yaw_rate_cmd, z_cmd, CMD_HOLD)
+            time.sleep(CMD_SETTLE)
+            self.c.simContinueForTime(self.dt)
+        else:
+            self.c.moveByRollPitchYawrateZAsync(
+                self.roll_sign * self.roll_cmd, self.pitch_sign * self.tilt_f,
+                self.yaw_sign * self.yaw_rate_cmd, z_cmd, self.dt).join()
 
-        obs = self._observe()
+        obs = self._observe()                                  # sync: sim is frozen while we read it
+
+        # ---- timing diagnostics
+        sim_dt = self.sim_t - self.prev_sim_t if self.prev_sim_t is not None else self.dt
+        self.prev_sim_t = self.sim_t
+        self.tm_sim += sim_dt; self.tm_n += 1
+        self.tm_speed += float(np.linalg.norm(self.v_world))
+        if wall_dt is not None:
+            self.tm_wall += wall_dt; self.tm_wn += 1
+
         x, y, z = (float(t) for t in self.p)
         ci = self.c.simGetCollisionInfo()
         collided = bool(ci.has_collided)
@@ -319,7 +380,10 @@ class AirSimEnv(gym.Env):
         info = {"pos": (x, y, z), "collided": collided, "flipped": flipped, "reached": reached,
                 "hit": ci.object_name if collided else "", "dist": dist,
                 "quat": self.q.copy(), "yaw_deg": math.degrees(q_yaw(self.q)),
-                "center_depth": self.center_depth}
+                "center_depth": self.center_depth,
+                "sim_dt_mean": self.tm_sim / max(1, self.tm_n),          # should equal --dt in sync mode
+                "wall_dt_mean": self.tm_wall / max(1, self.tm_wn),       # real seconds per step
+                "speed_mean": self.tm_speed / max(1, self.tm_n)}         # mean 3D speed (m/s)
         if self.dash:
             self.dash.update(obs["image"], ep=self.ep, ep_step=self.steps, total=self.total,
                              pos=info["pos"], quat=info["quat"], yaw=info["yaw_deg"],
@@ -328,6 +392,10 @@ class AirSimEnv(gym.Env):
         return obs, float(r), terminated, truncated, info
 
     def close(self):
+        try:                                           # never leave the simulator frozen
+            self.c.simPause(False)
+        except Exception:
+            pass
         if self.dash:
             self.dash.close()
 
@@ -534,8 +602,15 @@ class EpisodeLogger(BaseCallback):
             self.logger.record("episode/length", float(n))
             if info.get("dist") is not None:
                 self.logger.record("episode/final_goal_dist", float(info["dist"]))
+            tm = ""
+            if "sim_dt_mean" in info:
+                self.logger.record("timing/sim_dt", float(info["sim_dt_mean"]))
+                self.logger.record("timing/wall_dt", float(info["wall_dt_mean"]))
+                self.logger.record("timing/speed", float(info["speed_mean"]))
+                tm = (f" | sim_dt {info['sim_dt_mean']:.2f}s wall_dt {info['wall_dt_mean']:.2f}s "
+                      f"v {info['speed_mean']:.1f}m/s")
             print(f"ep {self.ep:4d} | steps {self.num_timesteps:7d} | len {n:3d} | R {r:7.2f} | "
-                  f"collided {col} | reached {ok}", flush=True)
+                  f"collided {col} | reached {ok}{tm}", flush=True)
             if r > self.best:
                 self.best = r
                 self.model.save(self.ckpt.replace(".zip", "_best.zip"))
@@ -621,6 +696,7 @@ def build_goal_bank(args):
     lo, hi = np.array(box[0::2]), np.array(box[1::2])   # (xmin,ymin,zmin), (xmax,ymax,zmax)
     c = airsim.MultirotorClient(ip=args.ip, port=args.port)
     c.confirmConnection()
+    c.simPause(False)
     c.reset(); c.enableApiControl(True); c.armDisarm(True)
     accepted, rejected, reasons, tries = [], [], {}, 0
     c.simPause(True)                                    # drone must not fall while we teleport it
@@ -666,6 +742,7 @@ def zpath(p):
 def env_kwargs(args):
     bank = load_goal_bank(args.goal_file) if (args.goal_file and args.mode == "train") else None
     return dict(goal=args.goal, goal_radius=args.goal_radius, max_steps=args.max_ep_steps,
+                dt=args.dt, sync=not args.async_step,
                 k_prog=args.k_prog, w_prox=args.w_prox, safe_dist=args.safe_dist,
                 w_time=args.w_time, w_smooth=args.w_smooth,
                 w_stall=args.w_stall, v_min=args.v_min,
@@ -701,20 +778,32 @@ def make_vec_env(args, signs):
     return DummyVecEnv(fns) if args.n_envs == 1 else SubprocVecEnv(fns)
 
 
+def save_buffer_atomic(model, buf_path):
+    """Write to a temp file first, then swap it in, so an interrupted save never leaves a 0-byte buffer."""
+    tmp = buf_path.replace(".pkl", "_tmp.pkl")
+    model.save_replay_buffer(tmp)
+    os.replace(tmp, buf_path)
+
+
 def train(args):
     if os.path.exists(STOP_FILE):
         os.remove(STOP_FILE)
     if args.goal is None and not args.goal_file:
         print("[warn] neither --goal nor --goal-file given: training without a goal")
     ckpt = zpath(args.ckpt)
-    buf_path = ckpt.replace(".zip", f"_buffer_r{REWARD_VERSION}.pkl")   # buffer for THIS reward
+    # the buffer is tagged with the reward version AND the stepping mode: transitions collected with
+    # free-running steps have different dynamics than synchronised ones and must not be mixed
+    mode_tag = "async" if args.async_step else "sync"
+    buf_path = ckpt.replace(".zip", f"_buffer_r{REWARD_VERSION}_{mode_tag}.pkl")
     old_buf = ckpt.replace(".zip", "_buffer.pkl")                       # saved by the old reward code
+    legacy_buf = ckpt.replace(".zip", f"_buffer_r{REWARD_VERSION}.pkl") # saved before synchronised stepping
     resumed = args.resume and os.path.exists(ckpt)
     if args.resume and not resumed:
         print(f"[resume] {ckpt} not found -> starting fresh")
 
     signs = get_signs(args)
-    print(f"[env] {args.n_envs} parallel envs on ports {args.port}..{args.port + args.n_envs - 1}",
+    print(f"[env] {args.n_envs} parallel envs on ports {args.port}..{args.port + args.n_envs - 1}; "
+          f"stepping: {'ASYNC (free-running sim)' if args.async_step else f'SYNC (paused sim, {args.dt}s per step)'}",
           flush=True)
     if args.goal_file:
         print(f"[env] random goal per episode from {args.goal_file} "
@@ -727,15 +816,27 @@ def train(args):
         shutil.copy(ckpt, backup)                              # safety copy of the pre-resume model
         model = SAC.load(ckpt, env=venv, device=DEV, tensorboard_log=args.logdir,
                          gradient_steps=gsteps)
+
+        loaded_buf = False
         if os.path.exists(buf_path):
-            model.load_replay_buffer(buf_path)
-            print(f"[resume] loaded {ckpt} at step {model.num_timesteps}, replay buffer "
-                  f"{model.replay_buffer.size()}/{model.replay_buffer.buffer_size} "
-                  f"(backup: {backup})", flush=True)
-        else:
+            if os.path.getsize(buf_path) == 0:
+                print(f"[resume] {buf_path} is empty (interrupted save) -> ignoring it", flush=True)
+            else:
+                try:
+                    model.load_replay_buffer(buf_path)
+                    loaded_buf = True
+                    print(f"[resume] loaded {ckpt} at step {model.num_timesteps}, replay buffer "
+                          f"{model.replay_buffer.size()}/{model.replay_buffer.buffer_size} "
+                          f"(backup: {backup})", flush=True)
+                except (EOFError, pickle.UnpicklingError, OSError) as e:
+                    print(f"[resume] replay buffer unreadable ({e!r}) -> ignoring it", flush=True)
+        if not loaded_buf:
             if os.path.exists(old_buf):
                 print("[resume] ignoring the old replay buffer: its rewards came from the old reward "
                       "function and would mislead the critic", flush=True)
+            if os.path.exists(legacy_buf) and not args.async_step:
+                print("[resume] ignoring the replay buffer from free-running steps: its dynamics differ "
+                      "from the synchronised steps used now", flush=True)
             model.learning_starts = model.num_timesteps + args.warmup   # refill the buffer first
             print(f"[resume] loaded {ckpt} at step {model.num_timesteps}; fresh buffer, "
                   f"{args.warmup} warm-up steps (random actions) before learning resumes "
@@ -762,10 +863,14 @@ def train(args):
         model.learn(total_timesteps=remaining, callback=cb, reset_num_timesteps=not resumed,
                     tb_log_name="sac")
     except KeyboardInterrupt:
-        print("stopped by user")
+        print("stopped by user (saving, please wait and do NOT press Ctrl+C again)", flush=True)
     finally:
         model.save(ckpt)
-        model.save_replay_buffer(buf_path)
+        try:
+            save_buffer_atomic(model, buf_path)
+        except Exception as e:
+            print(f"[warn] could not save replay buffer: {e!r} (previous buffer file left untouched)",
+                  flush=True)
         print(f"saved {ckpt} and replay buffer at step {model.num_timesteps}", flush=True)
         try:
             venv.close()
@@ -780,16 +885,20 @@ def evaluate(args):
     env = AirSimEnv(port=args.port, dashboard=args.dashboard, pitch_sign=signs[0],
                     roll_sign=signs[1], yaw_sign=signs[2], **env_kwargs(args))
     model = SAC.load(zpath(args.ckpt), device=DEV)
+    print(f"[eval] stepping: {'ASYNC' if args.async_step else f'SYNC ({args.dt}s per step)'}, "
+          f"goal radius {args.goal_radius} m, max {args.max_ep_steps} steps", flush=True)
     try:
         for ep in range(args.eval_eps):
             obs, _ = env.reset()
             done, R, n = False, 0.0, 0
             while not done and not os.path.exists(STOP_FILE):
-                a, _ = model.predict(obs, deterministic=False)
+                a, _ = model.predict(obs, deterministic=args.deterministic)
                 obs, r, term, trunc, info = env.step(a)
                 done, R, n = term or trunc, R + r, n + 1
             print(f"eval ep {ep}: reward {R:.2f}, steps {n}, collided {info['collided']}, "
-                  f"reached {info['reached']}, end pos {tuple(round(v, 1) for v in info['pos'])}")
+                  f"reached {info['reached']}, end pos {tuple(round(v, 1) for v in info['pos'])} | "
+                  f"sim_dt {info['sim_dt_mean']:.2f}s wall_dt {info['wall_dt_mean']:.2f}s "
+                  f"v {info['speed_mean']:.1f}m/s", flush=True)
             if os.path.exists(STOP_FILE):
                 break
     except KeyboardInterrupt:
@@ -802,8 +911,8 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("--mode", choices=["train", "eval", "build-goals"], default="train")
     p.add_argument("--ip", default="127.0.0.1", help="AirSim host (127.0.0.1 if using SSH tunnel)")
-    p.add_argument("--port", type=int, default=41456, help="RPC port of env 0; env i uses port + i")
-    p.add_argument("--n-envs", type=int, default=10, help="parallel environments (one AirSim instance each)")
+    p.add_argument("--port", type=int, default=41451, help="RPC port of env 0; env i uses port + i")
+    p.add_argument("--n-envs", type=int, default=1, help="parallel environments (one AirSim instance each)")
     p.add_argument("--utd", type=float, default=1.0,
                    help="gradient updates per collected transition (gradient_steps = n_envs * utd)")
     p.add_argument("--ckpt", default="sac_airsim.zip")
@@ -811,10 +920,15 @@ if __name__ == "__main__":
                    help="fixed goal point in AirSim NED coords (m); z is negative up")
     p.add_argument("--goal-file", default=None,
                    help="goals.json from --mode build-goals: random goal every episode (train only)")
-    p.add_argument("--goal-radius", type=float, default=2.0, help="reached if within this distance (m)")
+    p.add_argument("--goal-radius", type=float, default=2.0, help="reached if within this distance (m); use the SAME value in train and eval")
     p.add_argument("--dashboard", action="store_true", help="live OpenCV dashboard for env 0")
     p.add_argument("--logdir", default="runs", help="TensorBoard log directory")
     p.add_argument("--max-ep-steps", type=int, default=250)
+    p.add_argument("--dt", type=float, default=0.3, help="sim seconds per env step (use the SAME value in train and eval)")
+    p.add_argument("--async-step", action="store_true",
+                   help="old free-running stepping (sim keeps running while Python renders/infers); "
+                        "default is synchronised: sim paused between steps, exactly --dt per step")
+    p.add_argument("--deterministic", action="store_true", help="eval: use the mean action instead of sampling")
     p.add_argument("--total-steps", type=int, default=200_000, help="total env steps across all envs")
     p.add_argument("--extra-steps", type=int, default=0,
                    help="with --resume: train this many MORE steps (overrides --total-steps)")

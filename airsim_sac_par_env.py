@@ -802,7 +802,7 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("--mode", choices=["train", "eval", "build-goals"], default="train")
     p.add_argument("--ip", default="127.0.0.1", help="AirSim host (127.0.0.1 if using SSH tunnel)")
-    p.add_argument("--port", type=int, default=41451, help="RPC port of env 0; env i uses port + i")
+    p.add_argument("--port", type=int, default=41456, help="RPC port of env 0; env i uses port + i")
     p.add_argument("--n-envs", type=int, default=10, help="parallel environments (one AirSim instance each)")
     p.add_argument("--utd", type=float, default=1.0,
                    help="gradient updates per collected transition (gradient_steps = n_envs * utd)")

@@ -14,15 +14,7 @@ attitude-level control in **Microsoft AirSim** (Unreal Engine 4.27).
 | Chethan BN | SC23B093 |
 --
 
-## Background
-
-The starting point was the D3QN agent of Roghair *et al.* (2021), which steers a multirotor through cluttered
-AirSim scenes with ten discrete actions. Our first attempt to reproduce it with a DDQN-style agent
-**did not learn**: in the logged ~4.9 h run every episode ended in a collision (success rate 0 %, average
-return about −10). We therefore moved to SAC with continuous control and, alongside it, changed the
-environment (synchronised stepping, goal-conditioned reward, hardened collision logic). Because several
-things changed at once, **no causal comparison between DDQN and SAC is claimed**.
-
+## Paper and Our Work Divergence
 
 | Aspect | Baseline (paper) | This project |
 |---|---|---|
@@ -53,20 +45,8 @@ things changed at once, **no causal comparison between DDQN and SAC is claimed**
 - **Parallel training:** N AirSim/Unreal instances through `SubprocVecEnv`, resumable checkpoints and replay
   buffers, TensorBoard logging, and an optional live OpenCV dashboard.
 
-## Repository layout
-
-```
-.
-├── airsim_sac.py          # environment, dashboard, goal-bank builder, train / eval entry points
-├── launch_airsim.py       # starts N Unreal/AirSim instances (referenced by the code; not shown here)
-├── goals.json             # verified goal bank (one per map), created by --mode build-goals
-├── goals_map.png          # top-view map of accepted/rejected goals
-├── report.tex             # full implementation report (LaTeX)
-├── presentation.tex       # Beamer slides (Stanford theme)
-└── README.md
-```
-
-`airsim_sac.py` contains everything needed to train and evaluate. Start-up helpers, the quaternion
+## Files to Ponder
+`airsim_sac_par_env.py` contains everything needed to train and evaluate. Start-up helpers, the quaternion
 utilities, `AirSimEnv`, `Dashboard`, `EpisodeLogger` (SB3 callback), the goal-bank code and `train()` /
 `evaluate()` all live in that one file.
 
@@ -74,9 +54,7 @@ utilities, `AirSimEnv`, `Dashboard`, `EpisodeLogger` (SB3 callback), the goal-ba
 
 - **Python** 3.9+ (3.10/3.11 recommended)
 - **AirSim** with Unreal Engine 4.27 (the last UE4 release supported by the AirSim plugin)
-- A GPU is strongly recommended for both Unreal rendering and SAC updates. The code uses CUDA automatically
-  if available.
-
+- A **RTX 4070 Laptop GPU** with Intel Core **i9 14900HX** Processor with 32 GB RAM was used To perform all our Training
 ```bash
 pip install numpy msgpack-rpc-python
 pip install airsim opencv-python torch tensorboard stable-baselines3 gymnasium
@@ -86,7 +64,7 @@ pip install airsim opencv-python torch tensorboard stable-baselines3 gymnasium
 > **before** `airsim`.
 
 Memory: the Dict replay buffer stores a 4×64×64 `uint8` image for both the observation and next observation,
-about 33 kB per transition, so the default 20 000-transition buffer needs roughly 0.65 GB of RAM.
+about 33 kB per transition
 
 ## AirSim setup
 
@@ -109,7 +87,7 @@ All commands run from the repository root. Start the AirSim instance(s) first.
 **0. Build a verified goal bank** (one instance only; run once per map):
 
 ```bash
-python airsim_sac.py --mode build-goals --n-goals 200 --goal-box 20 90 -40 40 -10 -2
+python airsim_sac_par_env.py --mode build-goals --n-goals 200 --goal-box 20 90 -40 40 -10 -2
 ```
 
 `--goal-box` is `XMIN XMAX YMIN YMAX ZMIN ZMAX` in NED metres (the example samples 20–90 m north, ±40 m east
@@ -119,20 +97,20 @@ Add `--verify-fly` for an additional (slow) straight-line flight check of every 
 **1. Train:**
 
 ```bash
-python airsim_sac.py --mode train --goal-file goals.json --n-envs 10 \
+python airsim_sac_par_env.py --mode train --goal-file goals.json --n-envs 10 \
     --max-ep-time 60 --goal-radius 3.0 --dashboard
 ```
 
 Fixed goal instead of a bank:
 
 ```bash
-python airsim_sac.py --mode train --goal 60 10 -3 --n-envs 10 --max-ep-time 60 --goal-radius 3.0
+python airsim_sac_par_env.py --mode train --goal 60 10 -3 --n-envs 10 --max-ep-time 60 --goal-radius 3.0
 ```
 
 Resume an earlier run:
 
 ```bash
-python airsim_sac.py --mode train --goal-file goals.json --n-envs 10 --max-ep-time 60 \
+python airsim_sac_par_env.py --mode train --goal-file goals.json --n-envs 10 --max-ep-time 60 \
     --goal-radius 3.0 --resume --extra-steps 100000 --dashboard
 ```
 
@@ -142,7 +120,7 @@ window also stops training cleanly (it creates the `STOP_TRAINING` file).
 **2. Evaluate** on all environments in parallel (`--eval-eps` is episodes *per environment*):
 
 ```bash
-python airsim_sac.py --mode eval --goal-file goals.json --n-envs 10 --eval-eps 5 \
+python airsim_sac_par_env.py --mode eval --goal-file goals.json --n-envs 10 --eval-eps 5 \
     --max-ep-time 60 --goal-radius 3.0 --ckpt sac_airsim.zip --deterministic --eval-timeout 900
 ```
 
@@ -160,18 +138,6 @@ tensorboard --logdir runs
 
 Training is a curriculum across **environments**. The same agent is trained first in the simple Blocks map
 and then continues, with its weights, in the cluttered Neighborhood map.
-
-```bash
-# ---- stage 1: Blocks
-python airsim_sac.py --mode build-goals --goals-out goals_blocks.json --n-goals 200 --goal-box ...
-python airsim_sac.py --mode train --goal-file goals_blocks.json --n-envs 10 \
-    --max-ep-time 60 --goal-radius 3.0 --dashboard
-
-# ---- stage 2: switch the Unreal map to Neighborhood, restart the AirSim instances
-python airsim_sac.py --mode build-goals --goals-out goals_neighborhood.json --n-goals 250 --goal-box ...
-python airsim_sac.py --mode train --goal-file goals_neighborhood.json --n-envs 10 \
-    --max-ep-time 60 --goal-radius 3.0 --resume --extra-steps N2 --dashboard
-```
 
 What is carried over: actor, both critics, target networks and the learned entropy coefficient. What is
 **not**: the goal bank. Goals are map-specific NED coordinates, so build a new bank on each map.

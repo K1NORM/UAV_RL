@@ -1044,7 +1044,7 @@ if __name__ == "__main__":
     p.add_argument("--goals-out", default="goals.json")
     p.add_argument("--n-goals", type=int, default=200, help="stop after this many free goals")
     p.add_argument("--max-tries", type=int, default=3000, help="max candidate points to probe")
-    p.add_argument("--goal-box", type=float, nargs=6, default=[-40, 50, -40, 40, -50, -5],
+    p.add_argument("--goal-box", type=float, nargs=6, default=[-100, 100, -100, 100, -50, -5],
                    metavar=("XMIN", "XMAX", "YMIN", "YMAX", "ZMIN", "ZMAX"),
                    help="sampling region in NED metres (z negative = up)")
     p.add_argument("--min-goal-dist", type=float, default=15.0, help="min distance from the start (m)")

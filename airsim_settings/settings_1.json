@@ -1,6 +1,6 @@
 {
   "SettingsVersion": 1.2,
   "SimMode": "Multirotor",
-  "ApiServerPort": 41457,
+  "ApiServerPort": 41452,
   "ViewMode": "NoDisplay"
 }
